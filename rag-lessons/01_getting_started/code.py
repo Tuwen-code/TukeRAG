@@ -9,6 +9,12 @@ Lesson 01 — 你的第一个 RAG
 # 兼容 Python 3.8：让 list[str] 这种类型注解在旧版本也能正常解析
 from __future__ import annotations
 
+import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+
 # ──────────────────────────────────────────────────────────────
 # 兼容旧版 Python（3.8）自带的 sqlite3 版本过低、Chroma 无法启动的问题。
 # 如果你用的是 Python 3.9+，这段会自动跳过，无需关心。
@@ -16,23 +22,43 @@ from __future__ import annotations
 # ──────────────────────────────────────────────────────────────
 try:
     import pysqlite3
-    import sys
     sys.modules["sqlite3"] = pysqlite3
 except ImportError:
     pass  # 没装 pysqlite3 也没关系（Python 3.9+ 自带的 sqlite3 够新）
 
 import os
+from typing import Any
 
 import chromadb
 from dotenv import load_dotenv
+from openai import OpenAI
 from zhipuai import ZhipuAI
+
+load_dotenv()  # 把 .env 里的变量加载进环境变量
 
 # ──────────────────────────────────────────────────────────────
 # 常量配置：模型名、检索数量等。初学先不用动这里。
+#
+# 默认仍然使用智谱：embedding-3 做向量化，glm-4 做回答。
+# 如果想用火山方舟 Coding Plan，在 .env 里配置：
+#   EMBEDDING_PROVIDER=ark
+#   CHAT_PROVIDER=ark
+#   ARK_API_KEY=你的火山方舟 API Key
+#   ARK_MODEL=ark-code-latest
+#   ARK_EMBEDDING_MODEL=doubao-embedding-vision
 # ──────────────────────────────────────────────────────────────
-EMBEDDING_MODEL = "embedding-3"    # 智谱向量模型，默认输出 2048 维向量
-CHAT_MODEL = "glm-4"               # 智谱对话模型；想免费可换成 "glm-4-flash"
-TOP_K = 5                          # 每次检索返回最相关的几段
+EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "zhipu").strip().lower()
+CHAT_PROVIDER = os.getenv("CHAT_PROVIDER", os.getenv("LLM_PROVIDER", "zhipu")).strip().lower()
+
+ZHIPU_EMBEDDING_MODEL = os.getenv("ZHIPU_EMBEDDING_MODEL", "embedding-3")  # 智谱向量模型，默认输出 2048 维向量
+ZHIPU_CHAT_MODEL = os.getenv("ZHIPU_CHAT_MODEL", "glm-4")                  # 智谱对话模型；想免费可换成 "glm-4-flash"
+
+ARK_CODING_BASE_URL = "https://ark.cn-beijing.volces.com/api/coding/v3"
+ARK_BASE_URL = os.getenv("ARK_BASE_URL", ARK_CODING_BASE_URL)
+ARK_CHAT_MODEL = os.getenv("ARK_MODEL", os.getenv("ARK_CHAT_MODEL", "ark-code-latest"))
+ARK_EMBEDDING_MODEL = os.getenv("ARK_EMBEDDING_MODEL", "doubao-embedding-vision")
+
+TOP_K = 2                         # 每次检索返回最相关的几段
 COLLECTION_NAME = "acme_handbook"  # Chroma 里这个"集合"的名字
 CHROMA_PATH = "./chroma_db"        # Chroma 数据存在本地哪个文件夹
 
@@ -48,11 +74,12 @@ KNOWLEDGE = [
     "餐饮报销每人每餐不超过 80 元，差旅住宿一线城市不超过 500 元每晚；报销单需在费用发生后 30 个自然日内提交。",
     "经直属上级批准，员工每周可远程办公最多 2 个工作日；试用期员工不适用远程办公政策。",
     "ACME 公司茶水间位于 3 楼东侧，提供免费咖啡和零食，每天 15:00 供应下午茶。",
+    "ACME 公司wifi密码是123456"
 ]
 
 # 要问的问题。运行后可以改这里试不同问题。
 # QUESTION = "我在公司干了 4 年，能休几天年假？"
-QUESTION = "我在公司干了 4 年，能休几天年假？"
+QUESTION = "请告诉我公司的 wifi 密码"
 
 
 # ════════════════════════════════════════════════════════════
@@ -60,7 +87,6 @@ QUESTION = "我在公司干了 4 年，能休几天年假？"
 # ════════════════════════════════════════════════════════════
 def create_zhipu_client() -> ZhipuAI:
     """从 .env 读取 API Key，创建智谱 AI 客户端。"""
-    load_dotenv()  # 把 .env 里的变量加载进环境变量
     api_key = os.getenv("ZHIPUAI_API_KEY")
     if not api_key or api_key.startswith("xxxx"):
         raise RuntimeError(
@@ -70,17 +96,50 @@ def create_zhipu_client() -> ZhipuAI:
     return ZhipuAI(api_key=api_key)
 
 
+def create_ark_client() -> OpenAI:
+    """从 .env 读取 API Key，创建火山方舟（OpenAI 兼容）客户端。"""
+    api_key = os.getenv("ARK_API_KEY")
+    if not api_key or api_key.startswith("xxxx"):
+        raise RuntimeError(
+            "还没配置火山方舟 API Key！请在 .env 里填入 ARK_API_KEY，"
+            "并把 CHAT_PROVIDER 设置为 ark。"
+        )
+    return OpenAI(api_key=api_key, base_url=ARK_BASE_URL)
+
+
+def create_embedding_client() -> tuple[Any, str]:
+    """根据 EMBEDDING_PROVIDER 创建向量模型客户端，并返回对应模型名。"""
+    if EMBEDDING_PROVIDER == "zhipu":
+        return create_zhipu_client(), ZHIPU_EMBEDDING_MODEL
+
+    if EMBEDDING_PROVIDER == "ark":
+        return create_ark_client(), ARK_EMBEDDING_MODEL
+
+    raise RuntimeError("EMBEDDING_PROVIDER 只能配置为 zhipu 或 ark。")
+
+
+def create_chat_client() -> tuple[Any, str]:
+    """根据 CHAT_PROVIDER 创建生成模型客户端，并返回对应模型名。"""
+    if CHAT_PROVIDER == "zhipu":
+        return create_zhipu_client(), ZHIPU_CHAT_MODEL
+
+    if CHAT_PROVIDER == "ark":
+        return create_ark_client(), ARK_CHAT_MODEL
+
+    raise RuntimeError("CHAT_PROVIDER 只能配置为 zhipu 或 ark。")
+
+
 # ════════════════════════════════════════════════════════════
 # 第 1 步：向量化（Embedding）
 # ════════════════════════════════════════════════════════════
-def embed_texts(client: ZhipuAI, texts: list[str]) -> list[list[float]]:
+def embed_texts(client: Any, model: str, texts: list[str]) -> list[list[float]]:
     """把若干段文本变成向量。
 
     返回值是一个列表的列表：每个文本对应一个向量（一串浮点数）。
     语义相近的文本，向量在空间里也离得近——这是后面"检索"能成立的基础。
     """
     response = client.embeddings.create(
-        model=EMBEDDING_MODEL,
+        model=model,
         input=texts,
     )
     # response.data 里的元素顺序和 input 一一对应；按 index 排好序保证不错位
@@ -91,14 +150,14 @@ def embed_texts(client: ZhipuAI, texts: list[str]) -> list[list[float]]:
 # ════════════════════════════════════════════════════════════
 # 第 2 步：把知识向量化后存进向量库
 # ════════════════════════════════════════════════════════════
-def build_knowledge_base(client: ZhipuAI):
+def build_knowledge_base(client: Any, embedding_model: str):
     """把 KNOWLEDGE 里的每条文本向量化，存进 Chroma 向量库。
 
     Chroma 是一个本地向量数据库。我们用 PersistentClient 让数据落盘到
     ./chroma_db，下次运行还能复用（本课每次重建，先有个印象即可）。
     """
     # 1) 先算出每条知识的向量
-    embeddings = embed_texts(client, KNOWLEDGE)
+    embeddings = embed_texts(client, embedding_model, KNOWLEDGE)
 
     # ── 调试：看看 embeddings 长什么样 ──
     print(type(embeddings))              # <class 'list'>
@@ -125,10 +184,10 @@ def build_knowledge_base(client: ZhipuAI):
 # ════════════════════════════════════════════════════════════
 # 第 3 步：检索 —— 找出和问题最相关的几段
 # ════════════════════════════════════════════════════════════
-def retrieve(client: ZhipuAI, collection, question: str, top_k: int = TOP_K) -> list[str]:
+def retrieve(client: Any, embedding_model: str, collection, question: str, top_k: int = TOP_K) -> list[str]:
     """把问题也变成向量，去 Chroma 里找最接近的 top_k 段文本。"""
     # 问题同样要走 embedding
-    query_embedding = embed_texts(client, [question])[0]
+    query_embedding = embed_texts(client, embedding_model, [question])[0]
 
     results = collection.query(
         query_embeddings=[query_embedding],
@@ -142,7 +201,7 @@ def retrieve(client: ZhipuAI, collection, question: str, top_k: int = TOP_K) -> 
 # ════════════════════════════════════════════════════════════
 # 第 4 步：拼接 Prompt + 调大模型生成答案
 # ════════════════════════════════════════════════════════════
-def generate_answer(client: ZhipuAI, question: str, context_docs: list[str]) -> str:
+def generate_answer(client: Any, chat_model: str, question: str, context_docs: list[str]) -> str:
     """把检索到的片段拼进提示词，让 GLM 基于这些材料回答。
 
     注意提示词里的关键约束："只根据提供的材料回答，材料里没有就说不知道"。
@@ -153,15 +212,20 @@ def generate_answer(client: ZhipuAI, question: str, context_docs: list[str]) -> 
         f"【材料{i + 1}】{doc}" for i, doc in enumerate(context_docs)
     )
 
+    # prompt = (
+    #     f"你是一个严谨的问答助手。请只根据下面提供的材料回答用户问题。"
+    #     f"如果材料里没有相关信息，请直接回答“我不知道”，不要编造。\n\n"
+    #     f"【材料】\n{context_text}\n\n"
+    #     f"【用户问题】{question}"
+    # )
+
     prompt = (
-        f"你是一个严谨的问答助手。请只根据下面提供的材料回答用户问题。"
-        f"如果材料里没有相关信息，请直接回答“我不知道”，不要编造。\n\n"
-        f"【材料】\n{context_text}\n\n"
+        f"你是一个严谨的问答助手。"
         f"【用户问题】{question}"
     )
 
     response = client.chat.completions.create(
-        model=CHAT_MODEL,
+        model=chat_model,
         messages=[
             {"role": "user", "content": prompt}
         ],
@@ -178,10 +242,13 @@ def main():
     print("=" * 60)
 
     # 0. 准备
-    client = create_zhipu_client()
+    embedding_client, embedding_model = create_embedding_client()
+    chat_client, chat_model = create_chat_client()
+    print(f"Embedding：{EMBEDDING_PROVIDER} / {embedding_model}")
+    print(f"Chat：{CHAT_PROVIDER} / {chat_model}")
 
     # 1 & 2. 建知识库（文本 → 向量 → 存 Chroma）
-    collection = build_knowledge_base(client)
+    collection = build_knowledge_base(embedding_client, embedding_model)
 
     # ── 调试：看看 Chroma 里到底存了什么 ──
     all_data = collection.get(include=["embeddings", "documents"])
@@ -192,13 +259,13 @@ def main():
 
     # 3. 检索
     print(f"\n🔎 问题：{QUESTION}")
-    retrieved = retrieve(client, collection, QUESTION)
+    retrieved = retrieve(embedding_client, embedding_model, collection, QUESTION)
     print("\n📚 检索到的材料（模型会基于这些作答）：")
     for i, doc in enumerate(retrieved, 1):
         print(f"  [{i}] {doc}")
 
     # 4. 生成
-    answer = generate_answer(client, QUESTION, retrieved)
+    answer = generate_answer(chat_client, chat_model, QUESTION, retrieved)
     print("\n🤖 模型回答：")
     print(answer)
     print("\n" + "=" * 60)

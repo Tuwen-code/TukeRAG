@@ -12,6 +12,11 @@ Lesson 04 — 文档处理：加载与切块 (Chunking)
 from __future__ import annotations
 
 import os
+import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
@@ -40,11 +45,12 @@ def section_compare_chunk_sizes(text: str):
     print("② 不同 chunk_size 的切块对比")
     print("═" * 60)
 
-    for size in [200, 500, 1000]:
+    for size in [100, 500, 1000]:
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=size,
             chunk_overlap=0,  # 先不加重叠，纯粹看 size 的影响
-            separators=["\n\n", "\n", "。", "；", "，", " ", ""],
+            # separators=["\n\n", "\n", "。", "；", "，", " ", ""],
+            separators=["",],
         )
         chunks = splitter.split_text(text)
         print(f"\n【chunk_size={size}】")
@@ -69,8 +75,10 @@ def section_recursive_with_overlap(text: str):
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=500,
-        chunk_overlap=80,  # 重叠 80 字符，兜住边界信息
+        chunk_overlap=200,  # 重叠 80 字符，兜住边界信息
         separators=["\n\n", "\n", "。", "；", "，", " ", ""],
+        # separators=["",],
+
     )
     chunks = splitter.split_text(text)
 

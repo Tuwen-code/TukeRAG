@@ -12,14 +12,29 @@ Lesson 06 — 进阶检索：混合检索 + Rerank
 from __future__ import annotations
 
 import os
+import sys
+from typing import Any
 
 import chromadb
 import numpy as np
 from rank_bm25 import BM25Okapi
 from dotenv import load_dotenv
+from openai import OpenAI
 from zhipuai import ZhipuAI
 
-EMBEDDING_MODEL = "embedding-3"
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+
+load_dotenv()
+
+EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "zhipu").strip().lower()
+ZHIPU_EMBEDDING_MODEL = os.getenv("ZHIPU_EMBEDDING_MODEL", "embedding-3")
+ARK_CODING_BASE_URL = "https://ark.cn-beijing.volces.com/api/coding/v3"
+ARK_BASE_URL = os.getenv("ARK_BASE_URL", ARK_CODING_BASE_URL)
+ARK_EMBEDDING_MODEL = os.getenv("ARK_EMBEDDING_MODEL", "doubao-embedding-vision")
+EMBEDDING_BATCH_SIZE = 10
+
 COLLECTION_NAME = "lesson06_docs"
 CHROMA_PATH = "./chroma_db_06"
 
@@ -47,17 +62,37 @@ QUERY = "我想休个假放松一下，有什么政策？"
 
 
 def create_zhipu_client() -> ZhipuAI:
-    load_dotenv()
     api_key = os.getenv("ZHIPUAI_API_KEY")
     if not api_key or api_key.startswith("xxxx"):
         raise RuntimeError("请先在 .env 里配置 ZHIPUAI_API_KEY")
     return ZhipuAI(api_key=api_key)
 
 
-def embed_texts(client: ZhipuAI, texts: list[str]) -> np.ndarray:
-    resp = client.embeddings.create(model=EMBEDDING_MODEL, input=texts)
-    sorted_data = sorted(resp.data, key=lambda x: x.index)
-    return np.array([d.embedding for d in sorted_data])
+def create_ark_client() -> OpenAI:
+    api_key = os.getenv("ARK_API_KEY")
+    if not api_key or api_key.startswith("xxxx"):
+        raise RuntimeError("请先在 .env 里配置 ARK_API_KEY")
+    return OpenAI(api_key=api_key, base_url=ARK_BASE_URL)
+
+
+def create_embedding_client() -> tuple[Any, str]:
+    if EMBEDDING_PROVIDER == "zhipu":
+        return create_zhipu_client(), ZHIPU_EMBEDDING_MODEL
+
+    if EMBEDDING_PROVIDER == "ark":
+        return create_ark_client(), ARK_EMBEDDING_MODEL
+
+    raise RuntimeError("EMBEDDING_PROVIDER 只能配置为 zhipu 或 ark。")
+
+
+def embed_texts(client: Any, model: str, texts: list[str]) -> np.ndarray:
+    vectors = []
+    for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+        batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+        resp = client.embeddings.create(model=model, input=batch)
+        sorted_data = sorted(resp.data, key=lambda x: x.index)
+        vectors.extend(d.embedding for d in sorted_data)
+    return np.array(vectors)
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -172,10 +207,12 @@ def main():
     print("Lesson 06 — 进阶检索：混合检索 + Rerank")
     print("=" * 60)
 
-    client = create_zhipu_client()
+    client, embedding_model = create_embedding_client()
+    print(f"Embedding：{EMBEDDING_PROVIDER} / {embedding_model}")
+
     print("\n正在向量化...")
-    doc_vectors = embed_texts(client, DOCUMENTS)
-    query_vec = embed_texts(client, [QUERY])[0]
+    doc_vectors = embed_texts(client, embedding_model, DOCUMENTS)
+    query_vec = embed_texts(client, embedding_model, [QUERY])[0]
     build_chroma(doc_vectors)
     print(f"✅ {len(DOCUMENTS)} 篇文档已就绪")
 

@@ -10,16 +10,29 @@ Lesson 03 — 向量检索：从相似到 Top-K
 运行：python lessons/03_retrieval/code.py
 """
 from __future__ import annotations
+from typing import Any
 
 import os
+import sys
 import time
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
 import chromadb
 import numpy as np
 from dotenv import load_dotenv
 from zhipuai import ZhipuAI
+from openai import OpenAI
 
-EMBEDDING_MODEL = "embedding-3"
+load_dotenv()
+
+ARK_BASE_URL = os.getenv(
+    "ARK_BASE_URL",
+    "https://ark.cn-beijing.volces.com/api/coding/v3",
+)
+EMBEDDING_MODEL = os.getenv("ARK_EMBEDDING_MODEL", "doubao-embedding-vision")
 COLLECTION_NAME = "lesson03_docs"
 CHROMA_PATH = "./chroma_db_03"
 
@@ -52,14 +65,23 @@ QUESTION = "我在家办公的时候生病了，能请病假吗？"
 
 
 def create_zhipu_client() -> ZhipuAI:
-    load_dotenv()
     api_key = os.getenv("ZHIPUAI_API_KEY")
     if not api_key or api_key.startswith("xxxx"):
         raise RuntimeError("请先在 .env 里配置 ZHIPUAI_API_KEY")
     return ZhipuAI(api_key=api_key)
 
+def create_ark_client() -> OpenAI:
+    """从 .env 读取 API Key，创建火山方舟（OpenAI 兼容）客户端。"""
+    api_key = os.getenv("ARK_API_KEY")
+    if not api_key or api_key.startswith("xxxx"):
+        raise RuntimeError(
+            "还没配置火山方舟 API Key！请在 .env 里填入 ARK_API_KEY，"
+            "并把 CHAT_PROVIDER 设置为 ark。"
+        )
+    return OpenAI(api_key=api_key, base_url=ARK_BASE_URL)
 
-def embed_texts(client: ZhipuAI, texts: list[str]) -> np.ndarray:
+
+def embed_texts(client: Any, texts: list[str]) -> np.ndarray:
     """批量向量化，返回 numpy 数组。"""
     resp = client.embeddings.create(model=EMBEDDING_MODEL, input=texts)
     sorted_data = sorted(resp.data, key=lambda x: x.index)
@@ -84,6 +106,16 @@ def brute_force_search(
     sims = [cosine_sim(query_vec, dv) for dv in doc_vectors]
     # 按相似度从高到低排序，取前 top_k
     ranked = sorted(zip(docs, sims), key=lambda x: x[1], reverse=True)
+    return ranked[:top_k]
+
+def brute_force_search_with_filter(doc_vectors, query_vec, docs, metadatas, top_k, category_filter=None):
+    results = []
+    for i, dv in enumerate(doc_vectors):
+        if category_filter and metadatas[i]["category"] != category_filter:
+            continue  # 不符合类别的跳过
+        sim = cosine_sim(query_vec, dv)
+        results.append((docs[i], sim))
+    ranked = sorted(results, key=lambda x: x[1], reverse=True)
     return ranked[:top_k]
 
 
@@ -130,13 +162,20 @@ def section_brute_vs_chroma(client, doc_vectors, query_vec):
 
     # 暴力
     t0 = time.perf_counter()
-    brute = brute_force_search(doc_vectors, query_vec, DOCUMENTS, top_k=3)
+    brute = brute_force_search_with_filter(
+        doc_vectors,
+        query_vec,
+        DOCUMENTS,
+        METADATA,
+        top_k=3,
+        category_filter="远程",
+    )
     t_brute = (time.perf_counter() - t0) * 1000
 
     # Chroma
     collection = build_chroma_collection(doc_vectors)
     t0 = time.perf_counter()
-    chroma = chroma_search(collection, query_vec, top_k=3)
+    chroma = chroma_search(collection, query_vec, top_k=3, where={"category": "远程"})
     t_chroma = (time.perf_counter() - t0) * 1000
 
     print(f"\n问题：{QUESTION}\n")
@@ -181,7 +220,7 @@ def section_metadata_filter(collection, query_vec):
         print(f"  {1 - dist:.4f} | {doc}")
 
     print("\n【过滤 category='报销'】Top-3：")
-    for doc, dist in chroma_search(collection, query_vec, top_k=3, where={"category": "远程"}):
+    for doc, dist in chroma_search(collection, query_vec, top_k=3, where={"category": "报销"}):
         print(f"  {1 - dist:.4f} | {doc}")
 
     print("\n👉 观察：加过滤后，结果全是'报销'类，不会被请假/远程类的内容干扰。")
@@ -228,7 +267,7 @@ def main():
     print("Lesson 03 — 向量检索：从相似到 Top-K")
     print("=" * 60)
 
-    client = create_zhipu_client()
+    client = create_ark_client()
 
     print("\n正在向量化文档和问题...")
     doc_vectors = embed_texts(client, DOCUMENTS)

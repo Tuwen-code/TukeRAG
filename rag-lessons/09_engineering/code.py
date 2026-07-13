@@ -18,15 +18,35 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+import sys
+from typing import Any
 
 import chromadb
 from dotenv import load_dotenv
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from openai import OpenAI
 from zhipuai import ZhipuAI
 
-EMBEDDING_MODEL = "embedding-3"
-CHAT_MODEL = "glm-4"  # 想免费可换 "glm-4-flash"
-COLLECTION_NAME = "lesson09_kb"
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+
+load_dotenv()
+
+EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "zhipu").strip().lower()
+CHAT_PROVIDER = os.getenv("CHAT_PROVIDER", os.getenv("LLM_PROVIDER", "zhipu")).strip().lower()
+
+ZHIPU_EMBEDDING_MODEL = os.getenv("ZHIPU_EMBEDDING_MODEL", "embedding-3")
+ZHIPU_CHAT_MODEL = os.getenv("ZHIPU_CHAT_MODEL", "glm-4")  # 想免费可换 "glm-4-flash"
+
+ARK_CODING_BASE_URL = "https://ark.cn-beijing.volces.com/api/coding/v3"
+ARK_BASE_URL = os.getenv("ARK_BASE_URL", ARK_CODING_BASE_URL)
+ARK_EMBEDDING_MODEL = os.getenv("ARK_EMBEDDING_MODEL", "doubao-embedding-vision")
+ARK_CHAT_MODEL = os.getenv("ARK_MODEL", os.getenv("ARK_CHAT_MODEL", "ark-code-latest"))
+
+EMBEDDING_BATCH_SIZE = 10
+COLLECTION_PREFIX = "lesson09_kb"
 CHROMA_PATH = "./chroma_db_09"
 DOCS_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data", "sample_docs")
 
@@ -35,17 +55,54 @@ CHUNK_OVERLAP = 60
 TOP_K = 3
 
 
-def create_client() -> ZhipuAI:
-    load_dotenv()
+def safe_collection_name(provider: str, model: str) -> str:
+    """不同 embedding 模型使用不同 collection，避免新旧向量混在一起。"""
+    suffix = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{provider}_{model}")[:36]
+    return f"{COLLECTION_PREFIX}_{suffix}"
+
+
+def create_zhipu_client() -> ZhipuAI:
     api_key = os.getenv("ZHIPUAI_API_KEY")
     if not api_key or api_key.startswith("xxxx"):
         raise RuntimeError("请先在 .env 里配置 ZHIPUAI_API_KEY")
     return ZhipuAI(api_key=api_key)
 
 
-def embed(client: ZhipuAI, texts: list[str]) -> list[list[float]]:
-    resp = client.embeddings.create(model=EMBEDDING_MODEL, input=texts)
-    return [d.embedding for d in sorted(resp.data, key=lambda x: x.index)]
+def create_ark_client() -> OpenAI:
+    api_key = os.getenv("ARK_API_KEY")
+    if not api_key or api_key.startswith("xxxx"):
+        raise RuntimeError("请先在 .env 里配置 ARK_API_KEY")
+    return OpenAI(api_key=api_key, base_url=ARK_BASE_URL)
+
+
+def create_embedding_client() -> tuple[Any, str]:
+    if EMBEDDING_PROVIDER == "zhipu":
+        return create_zhipu_client(), ZHIPU_EMBEDDING_MODEL
+
+    if EMBEDDING_PROVIDER == "ark":
+        return create_ark_client(), ARK_EMBEDDING_MODEL
+
+    raise RuntimeError("EMBEDDING_PROVIDER 只能配置为 zhipu 或 ark。")
+
+
+def create_chat_client() -> tuple[Any, str]:
+    if CHAT_PROVIDER == "zhipu":
+        return create_zhipu_client(), ZHIPU_CHAT_MODEL
+
+    if CHAT_PROVIDER == "ark":
+        return create_ark_client(), ARK_CHAT_MODEL
+
+    raise RuntimeError("CHAT_PROVIDER 只能配置为 zhipu 或 ark。")
+
+
+def embed(client: Any, model: str, texts: list[str]) -> list[list[float]]:
+    vectors = []
+    for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+        batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+        resp = client.embeddings.create(model=model, input=batch)
+        sorted_data = sorted(resp.data, key=lambda x: x.index)
+        vectors.extend(d.embedding for d in sorted_data)
+    return vectors
 
 
 def file_hash(path: str) -> str:
@@ -66,7 +123,7 @@ def chunk_file(path: str) -> list[str]:
     return splitter.split_text(text)
 
 
-def build_or_update_kb(client: ZhipuAI, collection):
+def build_or_update_kb(client: Any, embedding_model: str, collection):
     """加载所有 md 文件，只向量化【新增或改过】的文件（embedding 缓存）。
 
     缓存逻辑：用文件内容 hash 判断。已在 Chroma 里的（hash 匹配）跳过。
@@ -84,7 +141,11 @@ def build_or_update_kb(client: ZhipuAI, collection):
         all_data = collection.get()
         for meta in all_data.get("metadatas", []):
             if meta and "src_hash" in meta:
-                existing.add(meta["src_hash"])
+                existing.add((
+                    meta["src_hash"],
+                    meta.get("embedding_provider"),
+                    meta.get("embedding_model"),
+                ))
     except Exception:
         pass
 
@@ -98,16 +159,22 @@ def build_or_update_kb(client: ZhipuAI, collection):
         fname = os.path.basename(path)
         fhash = file_hash(path)
         # 缓存命中：这个文件内容没变，跳过
-        if fhash in existing:
+        if (fhash, EMBEDDING_PROVIDER, embedding_model) in existing:
             skipped += 1
             continue
         chunks = chunk_file(path)
-        embs = embed(client, chunks)
+        embs = embed(client, embedding_model, chunks)
         for i, (chunk, emb) in enumerate(zip(chunks, embs)):
             new_chunks.append(chunk)
             new_embeddings.append(emb)
-            new_metas.append({"source": fname, "src_hash": fhash, "chunk_idx": i})
-            new_ids.append(f"{fname}_{i}")
+            new_metas.append({
+                "source": fname,
+                "src_hash": fhash,
+                "chunk_idx": i,
+                "embedding_provider": EMBEDDING_PROVIDER,
+                "embedding_model": embedding_model,
+            })
+            new_ids.append(f"{fname}_{fhash[:8]}_{EMBEDDING_PROVIDER}_{i}")
 
     if new_chunks:
         collection.add(
@@ -143,10 +210,10 @@ def build_prompt(question: str, retrieved: list) -> str:
     )
 
 
-def answer_stream(client: ZhipuAI, prompt: str):
+def answer_stream(client: Any, chat_model: str, prompt: str):
     """流式生成，逐字 yield。"""
     resp = client.chat.completions.create(
-        model=CHAT_MODEL,
+        model=chat_model,
         messages=[{"role": "user", "content": prompt}],
         stream=True,
     )
@@ -162,15 +229,20 @@ def main():
     print("=" * 60)
     print("输入问题开始问答，输 exit 退出。\n")
 
-    client = create_client()
+    embedding_client, embedding_model = create_embedding_client()
+    chat_client, chat_model = create_chat_client()
+    collection_name = safe_collection_name(EMBEDDING_PROVIDER, embedding_model)
+    print(f"Embedding：{EMBEDDING_PROVIDER} / {embedding_model}")
+    print(f"Chat：{CHAT_PROVIDER} / {chat_model}")
+    print(f"Chroma collection：{collection_name}")
 
     # 初始化 Chroma（持久化，跨会话复用）
     db = chromadb.PersistentClient(path=CHROMA_PATH)
-    collection = db.get_or_create_collection(name=COLLECTION_NAME)
+    collection = db.get_or_create_collection(name=collection_name)
 
     # 加载/更新知识库（带缓存）
     print("初始化知识库...")
-    build_or_update_kb(client, collection)
+    build_or_update_kb(embedding_client, embedding_model, collection)
     print()
 
     # 交互式 REPL
@@ -188,7 +260,7 @@ def main():
 
         # 检索
         print("\n🔎 检索中...")
-        query_vec = embed(client, [question])[0]
+        query_vec = embed(embedding_client, embedding_model, [question])[0]
         retrieved = retrieve(collection, query_vec)
 
         print("📚 找到相关材料：")
@@ -198,7 +270,7 @@ def main():
         # 流式生成
         prompt = build_prompt(question, retrieved)
         print("\n🤖 回答：")
-        for piece in answer_stream(client, prompt):
+        for piece in answer_stream(chat_client, chat_model, prompt):
             print(piece, end="", flush=True)
         print("\n")
 

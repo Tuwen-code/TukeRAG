@@ -10,6 +10,8 @@ Lesson 02 — 深入 Embedding：向量如何表示语义
 运行后会弹出一个图表窗口，关掉窗口程序才结束。
 """
 from __future__ import annotations
+import sys
+from typing import Any
 
 import os
 
@@ -18,12 +20,22 @@ import numpy as np
 from dotenv import load_dotenv
 from sklearn.decomposition import PCA
 from zhipuai import ZhipuAI
+from openai import OpenAI
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+
+load_dotenv()
 
 # 让 matplotlib 支持中文（Windows 上常用字体）
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "Arial Unicode MS"]
 plt.rcParams["axes.unicode_minus"] = False  # 负号显示
 
-EMBEDDING_MODEL = "embedding-3"
+ARK_CODING_BASE_URL = "https://ark.cn-beijing.volces.com/api/coding/v3"
+ARK_BASE_URL = os.getenv("ARK_BASE_URL", ARK_CODING_BASE_URL)
+EMBEDDING_MODEL = os.getenv("ARK_EMBEDDING_MODEL", "doubao-embedding-vision")
+EMBEDDING_BATCH_SIZE = 10
 
 # ──────────────────────────────────────────────────────────────
 # 实验句子：故意分成 3 组语义，方便你观察"同组相似度高、跨组相似度低"。
@@ -53,22 +65,35 @@ GROUP_LABELS = ["年假", "年假", "年假", "报销", "报销", "远程", "远
 GROUP_COLORS = {"年假": "red", "报销": "blue", "远程": "green", "天气": "gray"}
 
 
-def create_zhipu_client() -> ZhipuAI:
-    """从 .env 读 Key，创建智谱客户端（和第 1 课一样）。"""
-    load_dotenv()
-    api_key = os.getenv("ZHIPUAI_API_KEY")
+# def create_zhipu_client() -> ZhipuAI:
+#     """从 .env 读 Key，创建智谱客户端（和第 1 课一样）。"""
+#     load_dotenv()
+#     api_key = os.getenv("ZHIPUAI_API_KEY")
+#     if not api_key or api_key.startswith("xxxx"):
+#         raise RuntimeError(
+#             "还没配置 API Key！请把 .env.example 复制成 .env，填入真实 ZHIPUAI_API_KEY。"
+#         )
+#     return ZhipuAI(api_key=api_key)
+
+def create_ark_client() -> OpenAI:
+    """从 .env 读取 API Key，创建火山方舟（OpenAI 兼容）客户端。"""
+    api_key = os.getenv("ARK_API_KEY")
     if not api_key or api_key.startswith("xxxx"):
         raise RuntimeError(
-            "还没配置 API Key！请把 .env.example 复制成 .env，填入真实 ZHIPUAI_API_KEY。"
+            "还没配置火山方舟 API Key！请在 .env 里填入 ARK_API_KEY，"
+            "并把 CHAT_PROVIDER 设置为 ark。"
         )
-    return ZhipuAI(api_key=api_key)
+    return OpenAI(api_key=api_key, base_url=ARK_BASE_URL)
 
 
-def embed_texts(client: ZhipuAI, texts: list[str]) -> np.ndarray:
+def embed_texts(client: Any, texts: list[str]) -> np.ndarray:
     """把文本变成向量，返回 numpy 数组（形状：[句子数, 维度]）。"""
-    response = client.embeddings.create(model=EMBEDDING_MODEL, input=texts)
-    sorted_data = sorted(response.data, key=lambda x: x.index)
-    vectors = [item.embedding for item in sorted_data]
+    vectors = []
+    for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+        batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+        response = client.embeddings.create(model=EMBEDDING_MODEL, input=batch)
+        sorted_data = sorted(response.data, key=lambda x: x.index)
+        vectors.extend(item.embedding for item in sorted_data)
     return np.array(vectors)
 
 
@@ -85,7 +110,7 @@ def cosine_similarity_matrix(vectors: np.ndarray) -> np.ndarray:
     return normalized @ normalized.T
 
 
-def print_vector_preview(client: ZhipuAI):
+def print_vector_preview(client: Any):
     """第①部分：看看一句话的向量长什么样。"""
     print("\n" + "─" * 60)
     print("① 向量长什么样？")
@@ -184,7 +209,7 @@ def main():
     print("Lesson 02 — 深入 Embedding：向量如何表示语义")
     print("=" * 60)
 
-    client = create_zhipu_client()
+    client = create_ark_client()
 
     # ① 看向量样例
     print_vector_preview(client)
